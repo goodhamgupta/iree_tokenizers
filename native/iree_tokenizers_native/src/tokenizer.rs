@@ -1450,6 +1450,16 @@ fn sanitize_pre_tokenizer_node(node: &mut Value) -> bool {
             modified
         }
         Some("Split") => {
+            // Aion's original regex covers all input. Once the greedy fallback
+            // is removed, preserve unmatched spaces (e.g. before numbers) as
+            // isolated segments instead of discarding them via inverted Removed.
+            let preserve_aion_gaps = obj.get("behavior").and_then(Value::as_str) == Some("Removed")
+                && obj.get("invert").and_then(Value::as_bool) == Some(true)
+                && obj
+                    .get("pattern")
+                    .and_then(|p| p.get("Regex"))
+                    .and_then(Value::as_str)
+                    == Some(AION_GPT_SPLIT_WITH_WHITESPACE_FALLBACK);
             let Some(pattern) = obj.get_mut("pattern").and_then(Value::as_object_mut) else {
                 return false;
             };
@@ -1462,6 +1472,10 @@ fn sanitize_pre_tokenizer_node(node: &mut Value) -> bool {
             match rewrite_split_regex(current) {
                 Some(rewritten) if rewritten != current => {
                     *regex_value = Value::String(rewritten);
+                    if preserve_aion_gaps {
+                        obj.insert("behavior".to_owned(), Value::String("Isolated".to_owned()));
+                        obj.insert("invert".to_owned(), Value::Bool(false));
+                    }
                     true
                 }
                 _ => false,
@@ -1487,6 +1501,9 @@ const LING_GPT_SPLIT_WITH_WHITESPACE_FALLBACK: &str = r"'(?i:[sdmt]|ll|ve|re)|[^
 // Flint adds optional contractions to the two Unicode case branches.
 const FLINT_GPT_SPLIT_WITH_WHITESPACE_FALLBACK: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+// Aion combines optional contractions with groups of up to three digits.
+const AION_GPT_SPLIT_WITH_WHITESPACE_FALLBACK: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 fn rewrite_gpt_whitespace_fallback(pattern: &str) -> Option<String> {
     const TRAILING_WHITESPACE_FALLBACK: &str = r"|\s+";
 
@@ -1498,6 +1515,7 @@ fn rewrite_gpt_whitespace_fallback(pattern: &str) -> Option<String> {
         || pattern == PHONELLM_GPT_SPLIT_WITH_WHITESPACE_FALLBACK
         || pattern == LING_GPT_SPLIT_WITH_WHITESPACE_FALLBACK
         || pattern == FLINT_GPT_SPLIT_WITH_WHITESPACE_FALLBACK
+        || pattern == AION_GPT_SPLIT_WITH_WHITESPACE_FALLBACK
     {
         pattern
             .strip_suffix(TRAILING_WHITESPACE_FALLBACK)

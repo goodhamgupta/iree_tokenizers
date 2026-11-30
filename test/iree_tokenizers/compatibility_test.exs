@@ -220,6 +220,18 @@ defmodule IREETokenizers.CompatibilityTest do
     assert_whitespace_parity(tokenizer, reference, inputs)
   end
 
+  test "Aion Split preserves whitespace branch priority" do
+    fixture = fixture_path("aion_whitespace_minimal.json")
+    {:ok, tokenizer} = Tokenizer.from_file(fixture)
+    {:ok, reference} = HFTokenizer.from_file(fixture)
+
+    inputs =
+      ["   a", "a    a", "a   ", "   ", "a\t\ta", "a\n    a", "a  !", "a   111"] ++
+        Enum.map(1..16, &(String.duplicate(" ", &1) <> "a"))
+
+    assert_whitespace_parity(tokenizer, reference, inputs)
+  end
+
   test "Digits ByteLevel sequence drains finalization across segment batches" do
     fixture = fixture_path("digits_bytelevel_finalize.json")
     {:ok, tokenizer} = Tokenizer.from_file(fixture)
