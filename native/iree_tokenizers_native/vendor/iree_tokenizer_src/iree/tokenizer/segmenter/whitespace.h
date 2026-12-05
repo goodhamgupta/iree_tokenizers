@@ -6,21 +6,23 @@
 
 // Whitespace segmenter for pre-tokenization.
 //
-// Splits normalized text on whitespace boundaries. Each non-whitespace run
-// becomes a segment. Whitespace between segments is consumed but not emitted
-// as segments.
+// Matches HuggingFace's two whitespace pre-tokenizers:
 //
-// Example: "hello world" -> segments ["hello", "world"]
+// - `WhitespaceSplit` (`split_word_runs=false`): splits on Unicode whitespace
+//   boundaries. Each non-whitespace run becomes a segment.
+//   Example: "hello world" -> segments ["hello", "world"]
 //
-// This is the simplest pre-tokenizer, suitable for BPE models that handle
-// word boundaries during merging. For more sophisticated splitting
-// (punctuation, special characters), use other segmenter implementations.
+// - `Whitespace` (`split_word_runs=true`): splits with the regex
+//   `\w+|[^\w\s]+`. Runs of Unicode word characters and runs of non-word,
+//   non-whitespace characters become separate segments; whitespace is
+//   discarded.
+//   Example: "hello.world!" -> ["hello", ".", "world", "!"]
 //
 // Streaming Behavior:
-// - Scans input byte-by-byte for whitespace
-// - Emits segments as soon as whitespace boundary is found
+// - Scans input codepoint-by-codepoint
+// - Emits segments as soon as a boundary is found
 // - Buffers segment start position for partial processing
-// - finalize() emits final segment if input didn't end with whitespace
+// - finalize() emits final segment if input didn't end on a boundary
 
 #ifndef IREE_TOKENIZER_SEGMENTER_WHITESPACE_H_
 #define IREE_TOKENIZER_SEGMENTER_WHITESPACE_H_
@@ -34,8 +36,12 @@ extern "C" {
 
 // Allocates a whitespace segmenter that splits on whitespace boundaries.
 // Non-whitespace runs become segments; whitespace is consumed between them.
+// When |split_word_runs| is true, word-character runs and non-word-character
+// runs are also split from each other (HuggingFace `Whitespace` semantics);
+// otherwise every non-whitespace run is kept whole (`WhitespaceSplit`).
 iree_status_t iree_tokenizer_segmenter_whitespace_allocate(
-    iree_allocator_t allocator, iree_tokenizer_segmenter_t** out_segmenter);
+    bool split_word_runs, iree_allocator_t allocator,
+    iree_tokenizer_segmenter_t** out_segmenter);
 
 #ifdef __cplusplus
 }  // extern "C"

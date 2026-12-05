@@ -1,0 +1,13 @@
+[package]
+name = "iree-tokenizers-properties"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+ephyra = "=0.0.1"
+serde_json = "1"
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true

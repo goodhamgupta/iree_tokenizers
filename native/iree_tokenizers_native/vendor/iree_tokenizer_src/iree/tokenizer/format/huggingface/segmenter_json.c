@@ -568,14 +568,18 @@ iree_status_t iree_tokenizer_huggingface_parse_segmenter(
         pre_tokenizer_value, allocator, out_segmenter, out_flags);
   } else if (iree_string_view_equal(type_value, IREE_SV("Whitespace")) ||
              iree_string_view_equal(type_value, IREE_SV("WhitespaceSplit"))) {
-    // Whitespace and WhitespaceSplit are equivalent: split on whitespace,
-    // discard whitespace, keep non-whitespace segments. No additional JSON
-    // fields to parse.
+    // HuggingFace separates the two:
+    //   Whitespace      -> regex `\w+|[^\w\s]+` (word runs and symbol runs)
+    //   WhitespaceSplit -> split on Unicode whitespace only
+    // Both discard whitespace between segments. No additional JSON fields.
+    bool split_word_runs =
+        iree_string_view_equal(type_value, IREE_SV("Whitespace"));
     *out_flags |=
         IREE_TOKENIZER_HUGGINGFACE_PRE_TOKENIZER_FLAG_WORD_LEVEL_SPLIT;
     *out_flags |=
         IREE_TOKENIZER_HUGGINGFACE_PRE_TOKENIZER_FLAG_HAS_WHITESPACE_SPLIT;
-    return iree_tokenizer_segmenter_whitespace_allocate(allocator,
+    return iree_tokenizer_segmenter_whitespace_allocate(split_word_runs,
+                                                        allocator,
                                                         out_segmenter);
   }
 

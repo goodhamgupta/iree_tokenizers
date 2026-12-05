@@ -1,0 +1,1 @@
+{"version": "1.0", "model": {"type": "BPE", "unk_token": "[UNK]", "vocab": {"[UNK]": 0, "h": 1, "e": 2, "l": 3, "o": 4}, "merges": []}}

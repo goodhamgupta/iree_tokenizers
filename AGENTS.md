@@ -47,6 +47,8 @@ regress token IDs, decoded text, batch behavior, or streaming behavior against
   IREE C runtime bundle.
 - `test/iree_tokenizers/` - unit, compatibility, and gated pretrained tests.
 - `bench/` - reproducible parity and benchmark harnesses.
+- `bench/ephyra/` - Rust/ephyra property tests driving the NIF from Elixir;
+  open findings are tracked in `docs/EPHYRA_FINDINGS.md`.
 - `bench/results/` - checked-in generated reports/charts used by README claims.
 - `docs/UPSTREAM_BUGS.md` - historical failure modes and local fix notes.
 - `scripts/update_iree_bundle.sh` - refreshes the vendored IREE source bundle.

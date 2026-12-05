@@ -900,6 +900,11 @@ fn encoding_metadata(
     // consumes one source space byte (net +2).
     let metaspace_offsets = compute_metaspace_overheads(&vocab_texts, offsets);
 
+    // Unigram reports the surface text that produced an UNK id in `tokens`;
+    // WordPiece and BPE report the literal unknown-token string (HuggingFace
+    // creates those tokens with `unk_token`/`<unk>` as their value).
+    let substitute_unk_surface = tokenizer.model_type == "Unigram";
+
     let mut special_tokens_mask = Vec::with_capacity(ids.len());
     let mut tokens = Vec::with_capacity(ids.len());
 
@@ -915,7 +920,7 @@ fn encoding_metadata(
         // This makes encodings human-readable for vocabularies that do
         // not have byte-fallback coverage (e.g. T5 SentencePiece Unigram)
         // and matches elixir-nx/tokenizers byte-for-byte.
-        let token = if unk_id >= 0 && id == unk_id {
+        let token = if substitute_unk_surface && unk_id >= 0 && id == unk_id {
             unk_source_slice(
                 text,
                 offsets.get(index),
