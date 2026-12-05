@@ -206,6 +206,10 @@ static iree_status_t iree_tokenizer_bpe_encode_segment(
       const bool can_exact =
           iree_all_bits_set(model->flags,
                             IREE_TOKENIZER_BPE_FLAG_EXACT_COMPLETE_SEGMENTS) &&
+          !(iree_all_bits_set(
+                model->flags,
+                IREE_TOKENIZER_BPE_FLAG_HAS_RAW_WHITESPACE_TOKENS) &&
+            iree_tokenizer_bpe_segment_is_ascii_whitespace(segment)) &&
           iree_tokenizer_bpe_exact_can_encode(model, segment);
       if (model->end_of_word_suffix_length > 0 && !ignore_merges) {
         iree_string_view_t suffix = iree_make_string_view(

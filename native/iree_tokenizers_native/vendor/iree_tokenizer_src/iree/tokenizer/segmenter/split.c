@@ -17,6 +17,9 @@ typedef struct iree_tokenizer_segmenter_split_t {
   iree_allocator_t allocator;
   iree_tokenizer_regex_split_behavior_t behavior;
   bool invert;
+  // When true, segments consisting solely of ASCII digits are subdivided into
+  // groups of three counted from the right (see digits-from-right rewrite).
+  bool group_digits;
   // false = regex mode, true = literal mode.
   bool is_literal;
   union {
@@ -313,6 +316,9 @@ iree_tokenizer_split_handle_match(
 typedef struct {
   iree_tokenizer_segment_output_t output;
   iree_host_size_t chunk_base;
+  // Current call's input bytes (for digit-group inspection).
+  iree_string_view_t input;
+  bool group_digits;
   iree_host_size_t count;
   // End of last successfully emitted segment.
   iree_host_size_t last_end;
@@ -321,19 +327,56 @@ typedef struct {
 
 // Emits a segment. Empty segments (start >= end) are skipped.
 // Sets emitter->full on overflow; caller should check after batch of emits.
-static inline void iree_tokenizer_split_emit(
+static inline void iree_tokenizer_split_emit_one(
     iree_tokenizer_split_emitter_t* emitter, iree_host_size_t start,
-    iree_host_size_t end, bool absolute) {
-  if (start >= end || emitter->full) return;
+    iree_host_size_t end, iree_host_size_t offset) {
   if (emitter->count >= emitter->output.capacity) {
     emitter->full = true;
     return;
   }
-  iree_host_size_t offset = absolute ? 0 : emitter->chunk_base;
   emitter->output.values[emitter->count].start = start - offset;
   emitter->output.values[emitter->count].end = end - offset;
   emitter->count++;
-  emitter->last_end = end;
+}
+
+static inline void iree_tokenizer_split_emit(
+    iree_tokenizer_split_emitter_t* emitter, iree_host_size_t start,
+    iree_host_size_t end, bool absolute) {
+  if (start >= end || emitter->full) return;
+  iree_host_size_t offset = absolute ? 0 : emitter->chunk_base;
+  if (emitter->group_digits && !absolute && (end - start) > 3 &&
+      start >= offset && end - offset <= emitter->input.size) {
+    const uint8_t* data = (const uint8_t*)emitter->input.data + (start - offset);
+    iree_host_size_t length = end - start;
+    bool all_digits = true;
+    for (iree_host_size_t i = 0; i < length; ++i) {
+      if (data[i] < '0' || data[i] > '9') {
+        all_digits = false;
+        break;
+      }
+    }
+    if (all_digits) {
+      iree_host_size_t first = length % 3;
+      if (first == 0) first = 3;
+      iree_host_size_t cursor = start;
+      iree_host_size_t group = first;
+      while (cursor < end) {
+        if (emitter->count >= emitter->output.capacity) {
+          emitter->full = true;
+          break;
+        }
+        iree_host_size_t group_end = cursor + group;
+        if (group_end > end) group_end = end;
+        iree_tokenizer_split_emit_one(emitter, cursor, group_end, offset);
+        cursor = group_end;
+        group = 3;
+      }
+      emitter->last_end = emitter->full ? cursor : end;
+      return;
+    }
+  }
+  iree_tokenizer_split_emit_one(emitter, start, end, offset);
+  if (!emitter->full) emitter->last_end = end;
 }
 
 // Emits all segments from a match result. Returns true if none overflowed.
@@ -589,6 +632,7 @@ iree_status_t iree_tokenizer_segmenter_split_allocate(
   segmenter->allocator = allocator;
   segmenter->behavior = behavior;
   segmenter->invert = invert;
+  segmenter->group_digits = false;
   segmenter->is_literal = false;
   segmenter->regex.dfa = dfa;
   segmenter->regex.dfa_data = dfa_data;
@@ -640,6 +684,7 @@ iree_status_t iree_tokenizer_segmenter_split_literal_allocate(
     segmenter->allocator = allocator;
     segmenter->behavior = behavior;
     segmenter->invert = invert;
+    segmenter->group_digits = false;
     segmenter->is_literal = true;
     segmenter->literal.pattern_data = pattern_data;
     segmenter->literal.pattern =
@@ -726,6 +771,8 @@ static iree_status_t iree_tokenizer_segmenter_split_state_process(
   iree_tokenizer_split_emitter_t emitter = {
       .output = output,
       .chunk_base = chunk_base,
+      .input = input,
+      .group_digits = segmenter->group_digits,
       .count = 0,
       .last_end = self->last_emit_end,
       .full = false,
@@ -872,6 +919,8 @@ static iree_status_t iree_tokenizer_segmenter_split_state_finalize(
   iree_tokenizer_split_emitter_t emitter = {
       .output = output,
       .chunk_base = chunk_base,
+      .input = remaining_input,
+      .group_digits = segmenter->group_digits,
       .count = 0,
       .last_end = self->last_emit_end,
       .full = false,
@@ -1074,6 +1123,8 @@ static iree_status_t iree_tokenizer_segmenter_split_state_flush(
   iree_tokenizer_split_emitter_t emitter = {
       .output = output,
       .chunk_base = 0,  // Segments are absolute buffer positions.
+      .input = iree_string_view_empty(),
+      .group_digits = false,
       .count = 0,
       .last_end = self->last_emit_end,
       .full = false,
@@ -1191,3 +1242,10 @@ static const iree_tokenizer_segmenter_vtable_t
         .state_has_pending = iree_tokenizer_segmenter_split_state_has_pending,
         .state_flush = iree_tokenizer_segmenter_split_state_flush,
 };
+
+void iree_tokenizer_segmenter_split_set_group_digits(
+    iree_tokenizer_segmenter_t* segmenter, bool group_digits) {
+  iree_tokenizer_segmenter_split_t* self =
+      (iree_tokenizer_segmenter_split_t*)segmenter;
+  self->group_digits = group_digits;
+}

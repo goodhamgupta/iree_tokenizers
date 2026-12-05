@@ -645,6 +645,7 @@ void iree_tokenizer_regex_exec_initialize(
   state->dfa_state = dfa->header->start_state;
   state->match_start = 0;
   state->last_accept = 0;
+  state->last_accept_state = 0;
   state->in_match = false;
   state->has_accept = false;
   // No pending lookahead at start.
@@ -693,22 +694,39 @@ static inline iree_status_t iree_tokenizer_regex_emit_match(
   bool has_match = false;
 
   if (state->has_accept && state->has_accept_fallback) {
-    // The marked DeepSeek pattern's lookahead whitespace branch is branch 4.
-    // Earlier branches (notably its newline branch) must retain the normal
-    // longest-fallback behavior when they win.
-    bool prefer_lookahead =
-        iree_any_bit_set(
-            dfa->header->flags,
-            IREE_TOKENIZER_UTIL_REGEX_DFA_FLAG_PREFER_LOOKAHEAD) &&
-        state->best_branch_idx == 4;
+    // Alternation priority for mixed lookahead/fallback states such as
+    // `\s*[\r\n]+|\s+(?!\S)|\s+`:
+    //   - If a non-lookahead branch appears BEFORE the lookahead branch
+    //     (e.g. the newline branch), it keeps the normal longest-fallback
+    //     behavior when it wins.
+    //   - Otherwise the lookahead branch is written before the trailing
+    //     fallback and its accepted span wins, even when a later `\s+`
+    //     branch extends further (e.g. `"   a"` -> two spaces, then `" a"`).
+    // This is the per-state PCRE-compatibility flag computed by the DFA
+    // compiler; it generalizes the older hard-coded branch-index exception.
+    bool prefer_lookahead = false;
+    if (dfa->lookahead && state->last_accept_state < dfa->header->num_states) {
+      const iree_tokenizer_regex_lookahead_t* la =
+          &dfa->lookahead[state->last_accept_state];
+      bool has_fallback =
+          la->type == IREE_TOKENIZER_UTIL_REGEX_LOOKAHEAD_NEG_CHAR_WITH_FALLBACK ||
+          la->type ==
+              IREE_TOKENIZER_UTIL_REGEX_LOOKAHEAD_NEG_SHORTHAND_WITH_FALLBACK ||
+          la->type ==
+              IREE_TOKENIZER_UTIL_REGEX_LOOKAHEAD_NEG_CLASS_WITH_FALLBACK;
+      bool early_no_lookahead =
+          (la->flags &
+           IREE_TOKENIZER_UTIL_REGEX_LOOKAHEAD_FLAG_HAS_EARLY_NO_LOOKAHEAD) !=
+          0;
+      prefer_lookahead =
+          has_fallback && !early_no_lookahead &&
+          iree_any_bit_set(dfa->header->flags,
+                           IREE_TOKENIZER_UTIL_REGEX_DFA_FLAG_PREFER_LOOKAHEAD);
+    }
     bool prefer_longer = !prefer_lookahead &&
                          state->last_accept_fallback > state->last_accept;
 
     if (prefer_longer) {
-      // Hugging Face tokenizers uses the longest accepted fallback span for
-      // Split regexes such as \s+(?!\S)|\s+, so leading whitespace before a
-      // non-space token remains one segment instead of being shortened to
-      // satisfy the lookahead branch.
       match_end = state->last_accept_fallback;
     } else {
       match_end = state->last_accept;
@@ -954,6 +972,7 @@ static inline void iree_tokenizer_regex_evaluate_accepting_state(
           dfa, accepting_state, next_codepoint);
       if (!rejected) {
         state->last_accept = accept_pos;
+        state->last_accept_state = accepting_state;
         state->has_accept = true;
         state->pending_lookahead = false;
       }
@@ -970,6 +989,7 @@ static inline void iree_tokenizer_regex_evaluate_accepting_state(
           iree_unicode_utf8_decode(peek_view, &peek_position);
       if (next_codepoint == '\n') {
         state->last_accept = accept_pos;
+        state->last_accept_state = accepting_state;
         state->has_accept = true;
         state->pending_end_anchor = false;
       }
@@ -982,6 +1002,7 @@ static inline void iree_tokenizer_regex_evaluate_accepting_state(
     // No lookahead or end anchor - accept unconditionally.
     state->has_accept = true;
     state->last_accept = accept_pos;
+    state->last_accept_state = accepting_state;
   }
 }
 
@@ -1350,6 +1371,7 @@ static inline bool iree_tokenizer_regex_resolve_pending_lookahead(
   if (!rejected) {
     // Lookahead passed - record acceptance.
     state->last_accept = state->pending_match_end;
+    state->last_accept_state = state->pending_lookahead_state;
     state->has_accept = true;
   }
 
@@ -1385,6 +1407,7 @@ static inline bool iree_tokenizer_regex_resolve_pending_end_anchor(
   if (accepted) {
     if (!state->has_accept || pending_end > state->last_accept) {
       state->last_accept = pending_end;
+      state->last_accept_state = pending_state;
       state->has_accept = true;
     }
     should_commit = iree_tokenizer_regex_update_best_candidate(
@@ -1435,6 +1458,7 @@ iree_status_t iree_tokenizer_regex_exec_feed(
 
       iree_tokenizer_regex_reset_to_start(state, dfa, match_end);
       state->last_accept = match_end;
+      state->last_accept_state = dfa->header->start_state;
       if (match_end >= base_offset) {
         position = match_end - base_offset;
       } else {
@@ -1692,6 +1716,7 @@ iree_status_t iree_tokenizer_regex_exec_feed(
         iree_host_size_t resume_position = best_match_end;
         iree_tokenizer_regex_reset_to_start(state, dfa, resume_position);
         state->last_accept = resume_position;
+        state->last_accept_state = dfa->header->start_state;
         if (resume_position >= base_offset) {
           position = resume_position - base_offset;
         } else {
@@ -1731,6 +1756,7 @@ iree_status_t iree_tokenizer_regex_exec_finalize(
     // or if pending extends beyond current accept (same match, extended).
     if (!state->has_accept || state->pending_match_end > state->last_accept) {
       state->last_accept = state->pending_match_end;
+      state->last_accept_state = state->pending_lookahead_state;
       state->has_accept = true;
     }
     state->pending_lookahead = false;
@@ -1745,6 +1771,7 @@ iree_status_t iree_tokenizer_regex_exec_finalize(
     if (!state->has_accept ||
         pending_end > state->last_accept) {
       state->last_accept = pending_end;
+      state->last_accept_state = pending_state;
       state->has_accept = true;
     }
     iree_tokenizer_regex_update_best_candidate(
@@ -1761,6 +1788,7 @@ iree_status_t iree_tokenizer_regex_exec_finalize(
       iree_tokenizer_regex_requires_end_anchor(dfa, state->dfa_state)) {
     // End anchor satisfied - we're at end of input.
     state->last_accept = total_length;
+    state->last_accept_state = state->dfa_state;
     state->has_accept = true;
   }
 

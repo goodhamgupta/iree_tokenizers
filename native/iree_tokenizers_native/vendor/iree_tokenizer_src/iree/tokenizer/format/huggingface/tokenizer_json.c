@@ -59,6 +59,58 @@ static const iree_string_view_t kTopLevelAllowedKeys[] = {
 //     normalization runs (e.g., <|endoftext|>)
 //   - out_special_tokens_post_norm: normalized=true, matched after
 //     normalization transforms the input but BEFORE segmentation
+// Returns true when an added token can be matched safely on raw text even if
+// it is neither flagged special nor normalized. HuggingFace matches all
+// entries in `added_tokens`; we keep whitespace, control, and invisible-format
+// tokens out of the pre-segmentation matcher because they otherwise drop or
+// reorder surrounding text.
+static bool iree_tokenizer_added_token_is_plain(iree_string_view_t content) {
+  if (content.size == 0) return false;
+  // Closing-tag and pipe-delimited forms are usually prefixes of longer
+  // special tokens. Matching them on raw text creates artificial boundaries
+  // for partial inputs such as "</" or "</think"; keep them on the legacy path.
+  if (content.size >= 2 && content.data[0] == '<' &&
+      (content.data[1] == '/' ||
+       (content.data[1] == '|' && content.size >= 3))) {
+    return false;
+  }
+
+  for (iree_host_size_t i = 0; i < content.size;) {
+    uint8_t c = (uint8_t)content.data[i];
+    if (c <= 0x20 || c == 0x7F) return false;
+    if (c < 0x80) {
+      ++i;
+      continue;
+    }
+    // Decode the next codepoint to reject invisible format characters.
+    uint32_t codepoint = 0xFFFD;
+    iree_host_size_t advance = 1;
+    if ((c & 0xE0) == 0xC0 && i + 1 < content.size) {
+      codepoint = ((uint32_t)(c & 0x1F) << 6) |
+                  ((uint32_t)content.data[i + 1] & 0x3F);
+      advance = 2;
+    } else if ((c & 0xF0) == 0xE0 && i + 2 < content.size) {
+      codepoint = ((uint32_t)(c & 0x0F) << 12) |
+                  (((uint32_t)content.data[i + 1] & 0x3F) << 6) |
+                  ((uint32_t)content.data[i + 2] & 0x3F);
+      advance = 3;
+    } else if ((c & 0xF8) == 0xF0 && i + 3 < content.size) {
+      codepoint = ((uint32_t)(c & 0x07) << 18) |
+                  (((uint32_t)content.data[i + 1] & 0x3F) << 12) |
+                  (((uint32_t)content.data[i + 2] & 0x3F) << 6) |
+                  ((uint32_t)content.data[i + 3] & 0x3F);
+      advance = 4;
+    }
+    if ((codepoint >= 0x200B && codepoint <= 0x200F) ||
+        (codepoint >= 0x2060 && codepoint <= 0x206F) ||
+        codepoint == 0xFEFF || codepoint == 0x00A0 || codepoint == 0x3000) {
+      return false;
+    }
+    i += advance;
+  }
+  return true;
+}
+
 static iree_status_t iree_tokenizer_huggingface_build_special_tokens(
     const iree_tokenizer_huggingface_added_tokens_t* added_tokens,
     iree_allocator_t allocator,
@@ -82,7 +134,12 @@ static iree_status_t iree_tokenizer_huggingface_build_special_tokens(
     bool is_normalized = iree_any_bit_set(
         token->flags, IREE_TOKENIZER_HUGGINGFACE_ADDED_TOKEN_FLAG_NORMALIZED);
     // Include if special OR if normalized (needs pre-segmentation matching).
-    if (is_special || is_normalized) {
+    // Plain non-special, non-normalized tokens are also matched: HuggingFace
+    // treats every added_tokens entry as matchable (e.g. Spark `<unk>`).
+    iree_string_view_t count_content =
+        iree_tokenizer_huggingface_added_token_content(added_tokens, token);
+    if (is_special || is_normalized ||
+        iree_tokenizer_added_token_is_plain(count_content)) {
       ++match_count;
     }
   }
@@ -114,9 +171,10 @@ static iree_status_t iree_tokenizer_huggingface_build_special_tokens(
         token->flags, IREE_TOKENIZER_HUGGINGFACE_ADDED_TOKEN_FLAG_NORMALIZED);
 
     // Process if special OR if normalized (needs pre-segmentation matching).
-    if (is_special || is_normalized) {
-      iree_string_view_t content =
-          iree_tokenizer_huggingface_added_token_content(added_tokens, token);
+    iree_string_view_t content =
+        iree_tokenizer_huggingface_added_token_content(added_tokens, token);
+    if (is_special || is_normalized ||
+        iree_tokenizer_added_token_is_plain(content)) {
 
       // Convert HuggingFace flags to special_tokens flags.
       iree_tokenizer_special_token_flags_t special_flags =

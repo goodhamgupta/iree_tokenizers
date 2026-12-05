@@ -1433,6 +1433,178 @@ fn sanitize_huggingface_json(json: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+// ERNIE and Raon express "group digit runs into threes from the right" with
+// positive lookahead plus `\G`/`\A`/`\z`, which the vendored regex engine
+// does not support. Replace that part of the Sequence with the existing
+// optimized `thousands` Split pattern (`\d{1,3}(?=(?:\d{3})*\b)`).
+fn rewrite_sequence_digit_grouping(obj: &mut serde_json::Map<String, Value>) -> bool {
+    let Some(list) = obj.get_mut("pretokenizers").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let split_regex = |child: &Value| -> Option<String> {
+        let object = child.as_object()?;
+        if object.get("type").and_then(Value::as_str) != Some("Split") {
+            return None;
+        }
+        object
+            .get("pattern")?
+            .get("Regex")?
+            .as_str()
+            .map(str::to_owned)
+    };
+    let thousands_split = || {
+        serde_json::json!({
+            "type": "Split",
+            "pattern": {"Regex": "\\d{1,3}(?=(?:\\d{3})*\\b)"},
+            "behavior": "Isolated",
+            "invert": false
+        })
+    };
+
+    let is_ernie_digit_split = |regex: &str| -> bool {
+        (regex.contains("\\p{Nd}") || regex.contains("[\\p{Nd}]"))
+            && (regex.contains("(?=") || regex.contains("\\G") || regex.contains("\\A"))
+    };
+    let ernie_indices: Vec<usize> = list
+        .iter()
+        .enumerate()
+        .filter(|(_, child)| {
+            split_regex(child)
+                .map(|regex| is_ernie_digit_split(&regex))
+                .unwrap_or(false)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    let digits_index = list.iter().position(|child| {
+        child
+            .as_object()
+            .and_then(|o| o.get("type"))
+            .and_then(Value::as_str)
+            == Some("Digits")
+    });
+    if ernie_indices.len() == 3 {
+        let insert_at = digits_index.map(|i| i + 1).unwrap_or(ernie_indices[0]);
+        let mut rebuilt = Vec::with_capacity(list.len());
+        for (index, child) in list.drain(..).enumerate() {
+            if index == insert_at {
+                rebuilt.push(thousands_split());
+            }
+            if ernie_indices.contains(&index) {
+                continue;
+            }
+            rebuilt.push(child);
+        }
+        if digits_index.is_none() {
+            // No existing Digits stage: isolate runs before grouping.
+            rebuilt.insert(0, thousands_split());
+        }
+        *list = rebuilt;
+        return true;
+    }
+
+    // Raon keeps its digit grouping inside the main Split:
+    //   \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))
+    // The positive lookahead + nested negative lookahead are unsupported by
+    // the vendored engine. Strip that branch and turn on digits-from-right
+    // regrouping inside the main Split (only digit-only segments are grouped),
+    // so whitespace and punctuation boundaries are unchanged.
+    const RAON_BRANCH: &str = "\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))";
+    for index in 0..list.len() {
+        let Some(regex) = split_regex(&list[index]) else {
+            continue;
+        };
+        let Some(position) = regex.find(RAON_BRANCH) else {
+            continue;
+        };
+        let start = if position > 0 && regex.as_bytes()[position - 1] == b'|' {
+            position - 1
+        } else {
+            position
+        };
+        let end = position + RAON_BRANCH.len();
+        let mut stripped = regex;
+        stripped.replace_range(start..end, "");
+        let Some(pattern) = list[index]
+            .as_object_mut()
+            .and_then(|o| o.get_mut("pattern"))
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        pattern.insert("Regex".to_owned(), Value::String(stripped));
+        // Regroup digit-only segments inside the Split itself so whitespace
+        // and punctuation boundaries are unchanged.
+        if let Some(object) = list[index].as_object_mut() {
+            object.insert("iree_group_digits".to_owned(), Value::Bool(true));
+            object.insert("iree_prefer_lookahead".to_owned(), Value::Bool(true));
+        }
+        return true;
+    }
+
+    false
+}
+
+// Rewrites `(?![CLASS])\p{L}` (Raon, mid-pattern) into the equivalent
+// negated character class. The C parser only accepts negative lookaheads at
+// the end of a branch, but here the lookahead guards a single letter atom, so
+// `(?!CJK)\p{L}` is exactly `[^CJK \p{M}\p{N}\p{P}\p{S}\p{Z}\p{C}]`.
+fn rewrite_midpattern_letter_lookahead(pattern: &str) -> Option<String> {
+    fn find_class_end(bytes: &[u8], mut i: usize) -> Option<usize> {
+        let mut escaped = false;
+        while i < bytes.len() {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b']' {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+    let bytes = pattern.as_bytes();
+    let mut out = String::with_capacity(pattern.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        if pattern[i..].starts_with("(?!") && bytes.get(i + 3) == Some(&b'[') {
+            let class_start = i + 3;
+            if let Some(class_end) = find_class_end(bytes, class_start + 1) {
+                let close = class_end + 1;
+                let after = close + 1;
+                if bytes.get(close) == Some(&b')') && pattern[after..].starts_with("\\p{L}") {
+                    out.push_str("[^");
+                    out.push_str(&pattern[class_start + 1..class_end]);
+                    out.push_str("\\p{M}\\p{N}\\p{P}\\p{S}\\p{Z}\\p{C}]");
+                    i = after + 5;
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        let ch_len = pattern[i..].chars().next().unwrap().len_utf8();
+        out.push_str(&pattern[i..i + ch_len]);
+        i += ch_len;
+    }
+    if changed && out != pattern {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+// Tokenizers whose whitespace Split relies on the lookahead branch winning
+// over the longer `\s+` fallback. The vendored executor otherwise prefers the
+// longer fallback (needed for GPT2-style vocabularies with literal whitespace
+// tokens such as hksgz), so this is opt-in per exact pattern.
+const SPARK_SPLIT_WITH_LOOKAHEAD: &str = "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+|[\r\n]|\\s+(?!\\S)|\\s+";
+const MAXWELL_SPLIT_WITH_LOOKAHEAD: &str = "[^\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+fn requires_prefer_lookahead(pattern: &str) -> bool {
+    pattern == SPARK_SPLIT_WITH_LOOKAHEAD || pattern == MAXWELL_SPLIT_WITH_LOOKAHEAD
+}
+
 fn sanitize_pre_tokenizer_node(node: &mut Value) -> bool {
     let Some(obj) = node.as_object_mut() else {
         return false;
@@ -1440,39 +1612,333 @@ fn sanitize_pre_tokenizer_node(node: &mut Value) -> bool {
     let kind = obj.get("type").and_then(Value::as_str).map(str::to_owned);
     match kind.as_deref() {
         Some("Sequence") => {
-            let Some(list) = obj.get_mut("pretokenizers").and_then(Value::as_array_mut) else {
-                return false;
+            let mut modified = rewrite_sequence_digit_grouping(obj);
+            let child_matches = |target: &str| {
+                obj.get("pretokenizers")
+                    .and_then(Value::as_array)
+                    .map(|list| {
+                        list.iter().any(|child| {
+                            child
+                                .as_object()
+                                .and_then(|o| o.get("pattern"))
+                                .and_then(|p| p.get("Regex"))
+                                .and_then(Value::as_str)
+                                == Some(target)
+                        })
+                    })
+                    .unwrap_or(false)
             };
-            let mut modified = false;
+            let has_spark = child_matches(SPARK_SPLIT_WITH_LOOKAHEAD);
+            let has_maxwell = child_matches(MAXWELL_SPLIT_WITH_LOOKAHEAD);
+            let has_raon = !has_spark
+                && !has_maxwell
+                && obj
+                    .get("pretokenizers")
+                    .and_then(Value::as_array)
+                    .map(|list| {
+                        list.iter().any(|child| {
+                            child
+                                .as_object()
+                                .and_then(|o| o.get("iree_group_digits"))
+                                .and_then(Value::as_bool)
+                                == Some(true)
+                        })
+                    })
+                    .unwrap_or(false);
+            if has_spark || has_maxwell || has_raon {
+                obj.insert("iree_ordered_parent_probe".to_owned(), Value::Bool(true));
+                modified = true;
+            }
+            let Some(list) = obj.get_mut("pretokenizers").and_then(Value::as_array_mut) else {
+                return modified;
+            };
+            if has_spark {
+                if let Some(digits_index) = list.iter().position(|child| {
+                    child
+                        .as_object()
+                        .and_then(|o| o.get("type"))
+                        .and_then(Value::as_str)
+                        == Some("Digits")
+                }) {
+                    if digits_index > 1 {
+                        let digits = list.remove(digits_index);
+                        list.insert(1, digits);
+                        modified = true;
+                    }
+                }
+            }
             for child in list.iter_mut() {
                 modified |= sanitize_pre_tokenizer_node(child);
             }
             modified
         }
         Some("Split") => {
-            let Some(pattern) = obj.get_mut("pattern").and_then(Value::as_object_mut) else {
-                return false;
-            };
-            let Some(regex_value) = pattern.get_mut("Regex") else {
-                return false;
-            };
-            let Some(current) = regex_value.as_str() else {
-                return false;
-            };
-            match rewrite_split_regex(current) {
-                Some(rewritten) if rewritten != current => {
-                    *regex_value = Value::String(rewritten);
-                    true
-                }
-                _ => false,
+            let behavior_removed = obj.get("behavior").and_then(Value::as_str) == Some("Removed");
+            let invert = obj.get("invert").and_then(Value::as_bool) == Some(true);
+            let prefer_lookahead = obj
+                .get("pattern")
+                .and_then(Value::as_object)
+                .and_then(|p| p.get("Regex"))
+                .and_then(Value::as_str)
+                .is_some_and(requires_prefer_lookahead);
+            if prefer_lookahead {
+                obj.insert("iree_prefer_lookahead".to_owned(), Value::Bool(true));
             }
+            let Some(pattern) = obj.get_mut("pattern").and_then(Value::as_object_mut) else {
+                return prefer_lookahead;
+            };
+            let Some(current) = pattern
+                .get("Regex")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
+                return prefer_lookahead;
+            };
+            let Some(rewritten) = rewrite_split_regex(&current) else {
+                return prefer_lookahead;
+            };
+            if rewritten == current {
+                return prefer_lookahead;
+            }
+            pattern.insert("Regex".to_owned(), Value::String(rewritten));
+            // Aion/GigaChat use `Removed` + `invert` so the regex marks the
+            // pieces to keep and everything else is discarded. Once the
+            // redundant `\s+` fallback is dropped, an isolated space before a
+            // digit is no longer part of any match; switch to `Isolated`
+            // (keep unmatched text as its own segment) to preserve it.
+            if behavior_removed && invert && current == AION_GPT_SPLIT_WITH_WHITESPACE_FALLBACK {
+                obj.insert("behavior".to_owned(), Value::String("Isolated".to_owned()));
+                obj.insert("invert".to_owned(), Value::Bool(false));
+            }
+            true
         }
         _ => false,
     }
 }
 
 fn rewrite_split_regex(pattern: &str) -> Option<String> {
-    rewrite_gpt_whitespace_fallback(pattern).or_else(|| rewrite_unsupported_lookahead(pattern))
+    let mut current = pattern.to_owned();
+    let mut changed = false;
+
+    if let Some(rewritten) = rewrite_unicode_properties(&current) {
+        current = rewritten;
+        changed = true;
+    }
+    if let Some(rewritten) = rewrite_gpt_whitespace_fallback(&current) {
+        current = rewritten;
+        changed = true;
+    }
+    // The vendored class lexer treats each `\uXXXX` in a class as a single
+    // codepoint and resets range state, so `[\u0E00-\u0E7F]` matches the
+    // literal '-' too. Replace `\uXXXX` escapes with the actual character so
+    // the lexer sees ordinary literal ranges (which it handles correctly).
+    if let Some(rewritten) = rewrite_unicode_escapes(&current) {
+        current = rewritten;
+        changed = true;
+    }
+
+    if let Some(rewritten) = rewrite_midpattern_letter_lookahead(&current) {
+        current = rewritten;
+        changed = true;
+    }
+    if let Some(rewritten) = rewrite_unsupported_lookahead(&current) {
+        current = rewritten;
+        changed = true;
+    }
+
+    if changed {
+        Some(current)
+    } else {
+        None
+    }
+}
+
+// Rewrites `\uXXXX` (exactly four hex digits) to the literal UTF-8 character.
+// The vendored class lexer resets range state after a `\u` escape, so
+// `[\u0E00-\u0E7F]` otherwise matches a literal `-`.
+fn rewrite_unicode_escapes(pattern: &str) -> Option<String> {
+    fn is_regex_meta(c: char) -> bool {
+        matches!(
+            c,
+            '.' | '*'
+                | '+'
+                | '?'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '|'
+                | '^'
+                | '$'
+                | '\\'
+                | '-'
+        )
+    }
+    let bytes = pattern.as_bytes();
+    let mut out = String::with_capacity(pattern.len());
+    let mut i = 0;
+    let mut in_class = false;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            // Only `\uXXXX` inside character classes suffers from the class
+            // lexer resetting range state; outside classes the escape is fine
+            // and a literal (e.g. U+200D in a group) can change matching.
+            if in_class
+                && i + 6 <= bytes.len()
+                && bytes[i + 1] == b'u'
+                && bytes[i + 2..i + 6].iter().all(|b| b.is_ascii_hexdigit())
+            {
+                let hex = std::str::from_utf8(&bytes[i + 2..i + 6]).unwrap();
+                if let Ok(codepoint) = u32::from_str_radix(hex, 16) {
+                    if let Some(ch) = char::from_u32(codepoint) {
+                        if is_regex_meta(ch) {
+                            out.push('\\');
+                        }
+                        out.push(ch);
+                        i += 6;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            let ch_len = pattern[i..].chars().next().unwrap().len_utf8();
+            out.push_str(&pattern[i..i + ch_len]);
+            i += ch_len;
+            if i < bytes.len() {
+                let next_len = pattern[i..].chars().next().unwrap().len_utf8();
+                out.push_str(&pattern[i..i + next_len]);
+                i += next_len;
+            }
+            continue;
+        }
+        if bytes[i] == b'[' {
+            in_class = true;
+        } else if bytes[i] == b']' {
+            in_class = false;
+        }
+        let ch_len = pattern[i..].chars().next().unwrap().len_utf8();
+        out.push_str(&pattern[i..i + ch_len]);
+        i += ch_len;
+    }
+    if changed && out != pattern {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+// The vendored lexer only accepts general Unicode categories (L, N, P, M, S,
+// Z, C) outside character classes. HuggingFace tokenizers also use
+// subcategories (`\p{Nd}`) and script names (`\p{Han}`), so rewrite those to
+// forms the lexer accepts:
+//   * a subcategory outside a class becomes a one-element class, where the
+//     lexer maps it to its general category (`Nd` -> N);
+//   * `\p{Han}` becomes an explicit CJK ranges class (BMP ranges; the parity
+//     corpus uses common Han characters).
+// `\p{Nd}` maps to the general Number category (a superset: `²`, `½`, `Ⅷ`
+// also match) and `\p{Han}` covers the common Han ranges including Ext B.
+// Both are documented approximations; other subcategories/scripts are left to
+// fail loudly rather than silently widen.
+fn rewrite_unicode_properties(pattern: &str) -> Option<String> {
+    const HAN_RANGES: &str = "㐀-䶿一-鿿豈-﫿々〇𠀀-𪛟";
+    // An explicit scanner is needed because property names sit behind escapes
+    // and character-class context changes how they are decoded.
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.char_indices().peekable();
+    let mut in_class = false;
+    let mut changed = false;
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                if let Some(&(_, next)) = chars.peek() {
+                    if next == 'p' || next == 'P' {
+                        let negated = next == 'P';
+                        chars.next(); // consume p/P
+                        if let Some(&(_, '{')) = chars.peek() {
+                            chars.next(); // consume {
+                            let mut name = String::new();
+                            let mut closed = false;
+                            while let Some(&(_, c)) = chars.peek() {
+                                chars.next();
+                                if c == '}' {
+                                    closed = true;
+                                    break;
+                                }
+                                name.push(c);
+                            }
+                            if closed && (name == "Nd" || name == "Han") {
+                                let body = if name == "Han" {
+                                    HAN_RANGES.to_owned()
+                                } else {
+                                    format!("\\p{{{name}}}")
+                                };
+                                if in_class {
+                                    if negated {
+                                        // Negated script classes inside a class
+                                        // are not needed by the current corpus.
+                                        out.push('\\');
+                                        out.push('P');
+                                        out.push('{');
+                                        out.push_str(&name);
+                                        out.push('}');
+                                    } else {
+                                        out.push_str(&body);
+                                    }
+                                } else if negated {
+                                    out.push_str("[^");
+                                    out.push_str(&body);
+                                    out.push(']');
+                                } else {
+                                    out.push('[');
+                                    out.push_str(&body);
+                                    out.push(']');
+                                }
+                                changed = true;
+                                continue;
+                            }
+                            // Unknown/long property: copy verbatim so the C
+                            // lexer reports the original error.
+                            out.push('\\');
+                            out.push(if negated { 'P' } else { 'p' });
+                            out.push('{');
+                            out.push_str(&name);
+                            if closed {
+                                out.push('}');
+                            }
+                            continue;
+                        }
+                        // `\p` / `\P` not followed by a property name.
+                        out.push('\\');
+                        out.push(if negated { 'P' } else { 'p' });
+                        continue;
+                    }
+                    out.push('\\');
+                    out.push(next);
+                    chars.next();
+                } else {
+                    out.push('\\');
+                }
+            }
+            '[' => {
+                in_class = true;
+                out.push('[');
+            }
+            ']' => {
+                in_class = false;
+                out.push(']');
+            }
+            _ => out.push(ch),
+        }
+        let _ = idx;
+    }
+    if changed && out != pattern {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 const QWEN_GPT_SPLIT_WITH_WHITESPACE_FALLBACK: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -1487,6 +1953,13 @@ const LING_GPT_SPLIT_WITH_WHITESPACE_FALLBACK: &str = r"'(?i:[sdmt]|ll|ve|re)|[^
 // Flint adds optional contractions to the two Unicode case branches.
 const FLINT_GPT_SPLIT_WITH_WHITESPACE_FALLBACK: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+// Aion and GigaChat combine optional contractions with groups of up to three
+// digits and allow a slash after a punctuation run.
+const AION_GPT_SPLIT_WITH_WHITESPACE_FALLBACK: &str = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+// Horizon accepts ZWNJ/ZWJ in the letter branch and groups up to three digits.
+const HORIZON_GPT_SPLIT_WITH_WHITESPACE_FALLBACK: &str = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?(?:\\p{L}|\\p{M}|\\u200C|\\u200D)+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
 fn rewrite_gpt_whitespace_fallback(pattern: &str) -> Option<String> {
     const TRAILING_WHITESPACE_FALLBACK: &str = r"|\s+";
 
@@ -1498,6 +1971,8 @@ fn rewrite_gpt_whitespace_fallback(pattern: &str) -> Option<String> {
         || pattern == PHONELLM_GPT_SPLIT_WITH_WHITESPACE_FALLBACK
         || pattern == LING_GPT_SPLIT_WITH_WHITESPACE_FALLBACK
         || pattern == FLINT_GPT_SPLIT_WITH_WHITESPACE_FALLBACK
+        || pattern == AION_GPT_SPLIT_WITH_WHITESPACE_FALLBACK
+        || pattern == HORIZON_GPT_SPLIT_WITH_WHITESPACE_FALLBACK
     {
         pattern
             .strip_suffix(TRAILING_WHITESPACE_FALLBACK)
@@ -1651,6 +2126,111 @@ fn prefix_makes_lookahead_redundant(prefix: &str, body: &str) -> bool {
 
 #[cfg(test)]
 mod sanitize_tests {
+    #[test]
+    fn preserves_non_property_escapes_while_rewriting_properties() {
+        assert_eq!(
+            rewrite_split_regex(r"\s+|\p{Nd}+").as_deref(),
+            Some(r"\s+|[\p{Nd}]+")
+        );
+        assert_eq!(
+            rewrite_split_regex(r"[^\r\n\p{L}]?\p{Han}+").as_deref(),
+            Some(r"[^\r\n\p{L}]?[㐀-䶿一-鿿豈-﫿々〇𠀀-𪛟]+")
+        );
+        // Outside a class, `\u` escapes are left alone.
+        assert_eq!(rewrite_split_regex(r"a\u002Eb"), None);
+        // Inside a class, a metacharacter stays escaped when expanded.
+        assert_eq!(rewrite_split_regex(r"[\u002E]").as_deref(), Some(r"[\.]"));
+        // An escaped backslash is not a Unicode escape.
+        assert_eq!(rewrite_split_regex(r"\\u0041"), None);
+    }
+
+    #[test]
+    fn rewrites_issue_whitespace_patterns() {
+        for pattern in [
+            AION_GPT_SPLIT_WITH_WHITESPACE_FALLBACK,
+            HORIZON_GPT_SPLIT_WITH_WHITESPACE_FALLBACK,
+        ] {
+            let out = rewrite_split_regex(pattern).expect("expected rewrite");
+            assert!(
+                out.ends_with(r"\s+(?!\S)"),
+                "whitespace fallback not removed: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn aion_split_switches_to_isolated_after_rewrite() {
+        let json = format!(
+            r#"{{"pre_tokenizer":{{"type":"Sequence","pretokenizers":[{{"type":"Split","pattern":{{"Regex":{}}},"behavior":"Removed","invert":true}}]}}}}"#,
+            serde_json::to_string(AION_GPT_SPLIT_WITH_WHITESPACE_FALLBACK).unwrap()
+        );
+        let out = sanitize_huggingface_json(json.as_bytes()).expect("expected sanitized JSON");
+        let root: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let split = &root["pre_tokenizer"]["pretokenizers"][0];
+        assert_eq!(split["behavior"], "Isolated");
+        assert_eq!(split["invert"], false);
+    }
+
+    #[test]
+    fn prefer_lookahead_is_opt_in_per_issue_pattern() {
+        assert!(requires_prefer_lookahead(SPARK_SPLIT_WITH_LOOKAHEAD));
+        assert!(requires_prefer_lookahead(MAXWELL_SPLIT_WITH_LOOKAHEAD));
+        assert!(!requires_prefer_lookahead(
+            AION_GPT_SPLIT_WITH_WHITESPACE_FALLBACK
+        ));
+        assert!(!requires_prefer_lookahead(r"\s+(?!\S)|\s+"));
+    }
+
+    #[test]
+    fn rewrites_midpattern_letter_lookahead() {
+        let pattern = r"(?:(?:(?![\u4e00-\u9fa5\u3040-\u309f])\p{L})\p{M}*)+";
+        let out = rewrite_midpattern_letter_lookahead(pattern).expect("expected rewrite");
+        assert!(!out.contains("(?!"), "lookahead not removed: {out}");
+        assert!(out.contains("[^"), "expected negated class, got {out}");
+    }
+
+    #[test]
+    fn raon_sequence_rewrite_strips_digit_lookahead_and_sets_flags() {
+        let raon_pattern = r" ?[\u4e00-\u9fa5]+|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\s+(?!\S)|\s+";
+        let json = format!(
+            r#"{{"pre_tokenizer":{{"type":"Sequence","pretokenizers":[{{"type":"Split","pattern":{{"Regex":{}}},"behavior":"Isolated","invert":false}},{{"type":"ByteLevel","use_regex":false}}]}}}}"#,
+            serde_json::to_string(raon_pattern).unwrap()
+        );
+        let out = sanitize_huggingface_json(json.as_bytes()).expect("expected sanitized JSON");
+        let root: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let split = &root["pre_tokenizer"]["pretokenizers"][0];
+        let regex = split["pattern"]["Regex"].as_str().unwrap();
+        assert!(
+            !regex.contains("(?!\\p{N})"),
+            "digit lookahead kept: {regex}"
+        );
+        assert_eq!(split["iree_group_digits"], true);
+        assert_eq!(split["iree_prefer_lookahead"], true);
+    }
+
+    #[test]
+    fn rewrites_subcategory_and_script_properties_outside_classes() {
+        assert_eq!(
+            rewrite_split_regex("\\p{Nd}{1,3}").as_deref(),
+            Some("[\\p{Nd}]{1,3}")
+        );
+        assert_eq!(
+            rewrite_split_regex("\\P{Nd}").as_deref(),
+            Some("[^\\p{Nd}]")
+        );
+        let han = rewrite_split_regex("[^\\p{L}\\p{N}]?[\\p{Han}]+").expect("expected rewrite");
+        assert!(
+            han.contains("[㐀-䶿"),
+            "Han ranges must be literal, got {han}"
+        );
+        assert!(han.contains("一-鿿"));
+        // Other subcategories are left alone: the C lexer would widen them to
+        // the general category, which is silently wrong.
+        assert!(rewrite_split_regex("\\p{Lu}").is_none());
+        assert!(rewrite_split_regex("\\p").is_none());
+        assert!(rewrite_split_regex("\\p{N").is_none());
+    }
+
     #[test]
     fn rewrites_flint_whitespace_fallback() {
         let pattern = super::FLINT_GPT_SPLIT_WITH_WHITESPACE_FALLBACK;

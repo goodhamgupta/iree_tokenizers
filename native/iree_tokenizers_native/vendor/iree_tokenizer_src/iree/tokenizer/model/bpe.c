@@ -274,9 +274,7 @@ void iree_tokenizer_bpe_model_enable_exact_complete_segments(
       IREE_TOKENIZER_BPE_FLAG_BYTE_LEVEL_INPUT |
       IREE_TOKENIZER_BPE_FLAG_ENABLE_WORD_CACHE |
       IREE_TOKENIZER_BPE_FLAG_NO_BYTE_FALLBACK |
-      IREE_TOKENIZER_BPE_FLAG_IDENTITY_NORMALIZER |
-      IREE_TOKENIZER_BPE_FLAG_BYTE_LEVEL_REGEX |
-      IREE_TOKENIZER_BPE_FLAG_DIRECT_BYTE_LEVEL;
+      IREE_TOKENIZER_BPE_FLAG_IDENTITY_NORMALIZER;
   const iree_tokenizer_bpe_flags_t forbidden =
       IREE_TOKENIZER_BPE_FLAG_IGNORE_MERGES |
       IREE_TOKENIZER_BPE_FLAG_FUSE_UNK;
@@ -284,6 +282,29 @@ void iree_tokenizer_bpe_model_enable_exact_complete_segments(
       iree_any_bit_set(model->flags, forbidden) ||
       model->end_of_word_suffix_length != 0) {
     return;
+  }
+
+  // Models with literal whitespace tokens need the legacy raw-trie path for
+  // whitespace-only segments; without this, exact byte-level seeding turns
+  // `"    "` into the ByteLevel sentinel token `"ĠĠĠĠ"`.
+  const iree_host_size_t capacity = iree_tokenizer_vocab_capacity(model->vocab);
+  for (iree_host_size_t id = 0; id < capacity; ++id) {
+    iree_string_view_t text =
+        iree_tokenizer_vocab_token_text(model->vocab, (int32_t)id);
+    if (text.size == 0) continue;
+    bool all_whitespace = true;
+    for (iree_host_size_t i = 0; i < text.size; ++i) {
+      char c = text.data[i];
+      if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\f' &&
+          c != '\v') {
+        all_whitespace = false;
+        break;
+      }
+    }
+    if (all_whitespace) {
+      model->flags |= IREE_TOKENIZER_BPE_FLAG_HAS_RAW_WHITESPACE_TOKENS;
+      break;
+    }
   }
 
   // Per-segment routing additionally verifies mapped-byte coverage and raw
