@@ -439,6 +439,10 @@ typedef struct iree_tokenizer_regex_exec_state_t {
   // End position where lookahead passed (or unconditional accept if no
   // lookahead).
   iree_host_size_t last_accept;
+  // DFA state that produced |last_accept|. Used to read per-state lookahead
+  // metadata when deciding whether the lookahead branch outranks a longer
+  // fallback branch at emit time.
+  uint16_t last_accept_state;
   uint16_t dfa_state;  // Current DFA state.
   // Whether we're tracking a potential match.
   bool in_match;

@@ -41,7 +41,7 @@ extern "C" {
 // halving) keeps the working set cache-friendly for segmenters with multiple
 // children (e.g., DeepSeek V3's 4-stage Sequence pre-tokenizer).
 #ifndef IREE_TOKENIZER_TRANSFORM_BUFFER_MAX_SIZE
-#define IREE_TOKENIZER_TRANSFORM_BUFFER_MAX_SIZE (16 * 1024)
+#define IREE_TOKENIZER_TRANSFORM_BUFFER_MAX_SIZE (256 * 1024)
 #endif
 
 // Normalizer expansion factor for transform buffer sizing.
@@ -68,7 +68,7 @@ extern "C" {
 //
 // The encode_state_initialize function accepts any power-of-two allocation
 // >= 8. This constant only affects recommended_size(), not the hard minimum.
-#define IREE_TOKENIZER_TRANSFORM_BUFFER_MIN_SIZE 4096
+#define IREE_TOKENIZER_TRANSFORM_BUFFER_MIN_SIZE 32768
 
 // Tokenizer with builder pattern for construction.
 // See README.md for architecture, streaming patterns, and design details.

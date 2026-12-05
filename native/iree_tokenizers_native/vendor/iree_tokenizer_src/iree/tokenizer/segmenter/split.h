@@ -95,6 +95,10 @@ iree_status_t iree_tokenizer_segmenter_split_literal_allocate(
     bool invert, iree_allocator_t allocator,
     iree_tokenizer_segmenter_t** out_segmenter);
 
+// Enables digits-from-right regrouping of ASCII digit-only segments.
+void iree_tokenizer_segmenter_split_set_group_digits(
+    iree_tokenizer_segmenter_t* segmenter, bool group_digits);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

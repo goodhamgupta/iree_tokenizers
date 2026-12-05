@@ -266,6 +266,20 @@ static iree_status_t iree_tokenizer_parse_split_pre_tokenizer(
     header->flags |= IREE_TOKENIZER_UTIL_REGEX_DFA_FLAG_PREFER_LOOKAHEAD;
   }
 
+  bool group_digits = false;
+  IREE_RETURN_IF_ERROR(iree_json_try_lookup_bool(
+      pre_tokenizer_value, IREE_SV("iree_group_digits"),
+      /*default_value=*/false, &group_digits));
+  bool prefer_lookahead = false;
+  IREE_RETURN_IF_ERROR(iree_json_try_lookup_bool(
+      pre_tokenizer_value, IREE_SV("iree_prefer_lookahead"),
+      /*default_value=*/false, &prefer_lookahead));
+  if (prefer_lookahead) {
+    iree_tokenizer_regex_dfa_header_t* header =
+        (iree_tokenizer_regex_dfa_header_t*)dfa_data;
+    header->flags |= IREE_TOKENIZER_UTIL_REGEX_DFA_FLAG_PREFER_LOOKAHEAD;
+  }
+
   // Create the Split segmenter. On failure, free DFA data.
   status = iree_tokenizer_segmenter_split_allocate(
       dfa, dfa_data, behavior, invert, allocator, out_segmenter);
@@ -278,6 +292,9 @@ static iree_status_t iree_tokenizer_parse_split_pre_tokenizer(
   } else if (is_deepseek_v4_number_split) {
     (*out_segmenter)->flags |=
         IREE_TOKENIZER_SEGMENTER_FLAG_DEEPSEEK_NUMBER_HINT;
+  }
+  if (iree_status_is_ok(status) && group_digits) {
+    iree_tokenizer_segmenter_split_set_group_digits(*out_segmenter, true);
   }
   return status;
 }
@@ -390,7 +407,11 @@ static iree_status_t iree_tokenizer_parse_sequence_pre_tokenizer(
                        IREE_TOKENIZER_SEGMENTER_FLAG_DEEPSEEK_CJK_HINT) &&
       iree_any_bit_set(children[2]->flags,
                        IREE_TOKENIZER_SEGMENTER_FLAG_DEEPSEEK_MAIN_HINT);
-  if (ordered_parent_probe) {
+  bool force_ordered_probe = false;
+  IREE_RETURN_IF_ERROR(iree_json_try_lookup_bool(
+      pre_tokenizer_value, IREE_SV("iree_ordered_parent_probe"),
+      /*default_value=*/false, &force_ordered_probe));
+  if (ordered_parent_probe || force_ordered_probe) {
     for (iree_host_size_t i = 0; i < child_count; ++i) {
       children[i]->flags |= IREE_TOKENIZER_SEGMENTER_FLAG_ORDERED_PARENT_PROBE;
     }

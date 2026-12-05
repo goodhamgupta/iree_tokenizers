@@ -506,6 +506,14 @@ iree_tokenizer_special_tokens_match(
     // Total bytes matched so far (including this input).
     iree_host_size_t total_matched = state->match_position + input.size;
 
+    // The bytes already consumed are the prefix of the stored token (the
+    // fresh-match path only stores tokens the input is a prefix of). Every
+    // other token in the bucket must share that same prefix before its
+    // continuation bytes are compared; otherwise two equal-length tokens that
+    // share a bucket (e.g. `<tool_call>` and `<arg_value>` both starting with
+    // `<`) can falsely complete each other when the final chunk arrives.
+    const uint8_t* stored_content = stored_bstring + 1;
+
     // Scan all tokens in bucket to find matches at current position.
     uint32_t need_more_token_index = 0;
     bool need_more = false;
@@ -518,11 +526,16 @@ iree_tokenizer_special_tokens_match(
       // Skip tokens shorter than what we've already matched.
       if (token_length <= state->match_position) continue;
 
+      // The candidate must match the bytes already consumed.
+      if (memcmp(token_content, stored_content, state->match_position) != 0) {
+        continue;
+      }
+
       // Check if new input matches token at the continuation position.
-      iree_host_size_t bytes_to_check =
+      iree_host_size_t bytes_checked =
           iree_min(input.size, token_length - state->match_position);
       if (memcmp(input.data, token_content + state->match_position,
-                 bytes_to_check) != 0) {
+                 bytes_checked) != 0) {
         continue;  // This token doesn't match.
       }
 

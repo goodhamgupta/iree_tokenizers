@@ -84,6 +84,10 @@ typedef enum iree_tokenizer_bpe_flag_bits_e {
   IREE_TOKENIZER_BPE_FLAG_BYTE_LEVEL_REGEX = 1 << 7,
   // Loader signal: ByteLevel is the direct top-level pre-tokenizer.
   IREE_TOKENIZER_BPE_FLAG_DIRECT_BYTE_LEVEL = 1 << 8,
+  // The vocabulary contains literal ASCII-whitespace tokens. ByteLevel models
+  // with these must keep whitespace-only segments on the raw-trie path instead
+  // of the byte-level exact path (otherwise `"    "` becomes `"ĠĠĠĠ"`).
+  IREE_TOKENIZER_BPE_FLAG_HAS_RAW_WHITESPACE_TOKENS = 1 << 9,
 } iree_tokenizer_bpe_flag_bits_t;
 typedef uint32_t iree_tokenizer_bpe_flags_t;
 

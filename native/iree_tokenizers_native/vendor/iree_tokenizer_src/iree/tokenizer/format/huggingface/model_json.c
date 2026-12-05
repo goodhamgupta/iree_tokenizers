@@ -22,7 +22,7 @@
 //   - Max merge string: 1025 bytes (512 + space + 512 for pythia/gpt-neox)
 //   - >99.99% of tokens are under 128 bytes
 // Use 2048 to provide headroom for future tokenizers.
-#define IREE_TOKENIZER_MAX_MERGE_TOKEN_LENGTH 2048
+#define IREE_TOKENIZER_MAX_MERGE_TOKEN_LENGTH 8192
 
 // Model type for internal dispatch. Auto-detected from JSON.
 typedef enum iree_tokenizer_model_type_e {
